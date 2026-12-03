@@ -37,8 +37,15 @@ public class SalaryResolver {
 
     private final EmploymentContractRepository contractRepo;
 
-    /** Monthly pay plus where it came from — the source is surfaced in the run preview. */
-    public record Resolved(BigDecimal monthly, String source, String problem) {
+    /**
+     * Monthly pay plus where it came from — the source is surfaced in the run preview.
+     *
+     * @param contract the contract the figure came from, or null when it fell back to the position
+     *     grade. Carried so the caller can read the rest of the package (allowances, deductions)
+     *     off the same record instead of looking the contract up a second time.
+     */
+    public record Resolved(BigDecimal monthly, String source, String problem,
+                           EmploymentContract contract) {
         public boolean payable() {
             return problem == null;
         }
@@ -65,24 +72,32 @@ public class SalaryResolver {
             // withholding tax as if it were monthly produces meaningless figures.
             if (period.startsWith("fixed")) {
                 return new Resolved(BigDecimal.ZERO, "contract",
-                        "Fixed-price contract — not paid through payroll runs");
+                        "Fixed-price contract — not paid through payroll runs", contract);
             }
 
             BigDecimal monthly = toMonthly(contract.getSalaryAmount(), period);
-            return new Resolved(monthly, "Contract (" + period + ")", null);
+            return new Resolved(monthly, "Contract (" + period + ")", null, contract);
         }
 
         BigDecimal grade = setup == null ? null : setup.getBaseSalary();
         if (grade != null && grade.compareTo(BigDecimal.ZERO) > 0) {
-            return new Resolved(grade, "Position salary grade", null);
+            return new Resolved(grade, "Position salary grade", null, contract);
         }
 
         return new Resolved(BigDecimal.ZERO, null,
-                "No salary on the employment contract or the position");
+                "No salary on the employment contract or the position", contract);
     }
 
-    /** Normalise a contract's stated period to the monthly basis statutory deductions assume. */
-    private static BigDecimal toMonthly(BigDecimal amount, String period) {
+    /**
+     * Normalise a contract's stated period to the monthly basis statutory deductions assume.
+     *
+     * <p>Public because back-pay calculation needs the same conversion: a raise stated weekly has
+     * to be compared against an old rate stated monthly, and a second implementation of this table
+     * would eventually disagree with the one payroll actually pays by.
+     */
+    public static BigDecimal toMonthly(BigDecimal amount, String rawPeriod) {
+        if (amount == null) return BigDecimal.ZERO;
+        String period = rawPeriod == null ? "monthly" : rawPeriod.trim().toLowerCase();
         BigDecimal monthly = switch (period) {
             case "hourly" -> amount.multiply(HOURS_PER_MONTH);
             case "daily" -> amount.multiply(DAYS_PER_MONTH);

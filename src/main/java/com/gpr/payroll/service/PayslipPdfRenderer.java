@@ -117,7 +117,7 @@ public class PayslipPdfRenderer {
             case "payslipHeader" -> doc.add(headerTable(p));
             case "compensation" -> addSection(doc, "Compensation", compensation(p));
             case "overtimeTable" -> addSection(doc, "Overtime", overtime(p));
-            case "allowancesTable" -> addSection(doc, "Allowances", allowances(p));
+            case "allowancesTable" -> addSection(doc, allowancesHeading(p), allowances(p));
             case "grossPay" -> addSection(doc, "Gross pay",
                     new Section(List.of(), Map.of(), peso(p.getGrossPay()), false));
             case "deductionsTable" -> addSection(doc, "Deductions", deductions(p));
@@ -144,10 +144,54 @@ public class PayslipPdfRenderer {
         return new Section(rows, Map.of(), peso(p.getOvertimePay()), isZero(p.getOvertimePay()));
     }
 
+    /**
+     * Allowances, plus any earning-side one-off adjustments for the period.
+     *
+     * <p>Adjustments ride in this section rather than getting a block of their own because payslip
+     * blocks are locked and seeded: a company that has customised its layout holds a frozen
+     * snapshot, so a new block type would be invisible there and its gross would no longer equal
+     * the sum of the sections above it. Unpaid leave already rides inside Deductions for the same
+     * reason. They stay a distinctly labelled group, never mixed in with the recurring allowances.
+     */
     private static Section allowances(Payslip p) {
-        List<Row> rows = toRows(p.getAllowanceLines());
-        if (rows.isEmpty()) rows.add(new Row("Allowances", peso(p.getIncentives())));
-        return new Section(rows, Map.of(), peso(p.getIncentives()), isZero(p.getIncentives()));
+        List<Row> adjustments = adjustmentRows(p, true);
+        BigDecimal total = zn(p.getIncentives()).add(zn(p.getAdjustmentEarnings()));
+
+        if (adjustments.isEmpty()) {
+            List<Row> rows = toRows(p.getAllowanceLines());
+            if (rows.isEmpty()) rows.add(new Row("Allowances", peso(p.getIncentives())));
+            return new Section(rows, Map.of(), peso(p.getIncentives()), isZero(p.getIncentives()));
+        }
+
+        Map<String, List<Row>> groups = new LinkedHashMap<>();
+        List<Row> recurring = toRows(p.getAllowanceLines());
+        if (!recurring.isEmpty()) groups.put("Allowances", recurring);
+        groups.put("Adjustments", adjustments);
+        return new Section(List.of(), groups, peso(total), isZero(total));
+    }
+
+    /** Says what the section actually contains, so a dispute payout isn't filed under "Allowances". */
+    private static String allowancesHeading(Payslip p) {
+        return isZero(p.getAdjustmentEarnings()) ? "Allowances" : "Allowances & adjustments";
+    }
+
+    /**
+     * Adjustment lines for one side of the payslip. They are stored signed — positive is an
+     * earning — and printed unsigned, since the section they appear under already says which way
+     * the money went.
+     */
+    private static List<Row> adjustmentRows(Payslip p, boolean earnings) {
+        List<Row> rows = new ArrayList<>();
+        for (PayslipLine l : nn(p.getAdjustmentLines())) {
+            BigDecimal amt = zn(l.getAmount());
+            if (amt.signum() == 0 || (amt.signum() > 0) != earnings) continue;
+            rows.add(new Row(l.getLabel(), peso(amt.abs())));
+        }
+        return rows;
+    }
+
+    private static BigDecimal zn(BigDecimal v) {
+        return v == null ? BigDecimal.ZERO : v;
     }
 
     private static Section deductions(Payslip p) {
@@ -166,6 +210,12 @@ public class PayslipPdfRenderer {
         if (!isZero(p.getAbsences())) {
             groups.put("Leave", List.of(new Row("Unpaid leave", peso(p.getAbsences()))));
         }
+
+        // Its own group, like unpaid leave above: a recovery is a one-off event with a reason, not
+        // one of the company's standing deductions.
+        List<Row> adjustments = adjustmentRows(p, false);
+        if (!adjustments.isEmpty()) groups.put("Adjustments", adjustments);
+
         return new Section(List.of(), groups, peso(p.getTotalDeductions()),
                 isZero(p.getTotalDeductions()));
     }

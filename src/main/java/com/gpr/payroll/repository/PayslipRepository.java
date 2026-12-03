@@ -43,6 +43,23 @@ public interface PayslipRepository extends JpaRepository<Payslip, Long> {
         """)
     Page<Payslip> findMine(@Param("employeeId") String employeeId, Pageable pageable);
 
+    /**
+     * Released payslips covering any day on or after {@code from} — the periods a backdated salary
+     * change has to make up for.
+     *
+     * <p>Only released ones: a draft or merely generated run has not paid anybody yet, and will be
+     * recomputed at the new rate when it processes, so including it would pay the difference twice.
+     */
+    @Query("""
+        SELECT p FROM Payslip p
+        WHERE p.employeeId = :employeeId
+          AND p.payrollRun.status = 'released'
+          AND p.periodEnd >= :from
+        ORDER BY p.periodEnd ASC
+        """)
+    List<Payslip> findReleasedSince(@Param("employeeId") String employeeId,
+                                    @Param("from") java.time.LocalDate from);
+
     @Query("SELECT COALESCE(SUM(p.incentives),0) FROM Payslip p WHERE p.payrollRun.status = 'released'")
     BigDecimal sumReleasedIncentives();
 

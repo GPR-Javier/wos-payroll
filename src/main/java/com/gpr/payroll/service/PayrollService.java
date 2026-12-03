@@ -72,6 +72,7 @@ public class PayrollService {
     private final com.gpr.payroll.client.TemplateClient templateClient;
     private final com.gpr.payroll.client.NotificationClient notificationClient;
     private final PayslipPdfRenderer       payslipPdfRenderer;
+    private final SalaryAdjustmentService  salaryAdjustmentService;
 
     // ── Stats ─────────────────────────────────────────────────────────────────
 
@@ -160,6 +161,11 @@ public class PayrollService {
             BigDecimal overtimePay,
             /** Per-type overtime/premium lines (regular OT, rest day, holiday…). */
             List<PayslipOvertimeLine> overtimeLines,
+            /**
+             * Signed one-off adjustments this run would carry — surfaced in the preview because an
+             * unexpected net is most often a dispute payout the previewer had forgotten about.
+             */
+            List<PayslipLine> adjustmentLines,
             BigDecimal grossPay,
             /** Unpaid leave for the period — broken out because it's the line people query. */
             BigDecimal absences,
@@ -174,6 +180,112 @@ public class PayrollService {
             String reason) {}
 
     /**
+     * What one employee is actually paid today — basic, where it came from, and the allowance and
+     * deduction rules that go with it.
+     *
+     * @param source "Contract (monthly)" or "Position salary grade" — an unexpected figure is
+     *     almost always the fallback kicking in, and naming it saves opening two other screens
+     * @param problem non-null when payroll could not resolve pay at all
+     */
+    public record PayPackage(
+            Long userId,
+            BigDecimal basicAmount,
+            String period,
+            BigDecimal monthlyEquivalent,
+            String source,
+            Long contractId,
+            String contractNumber,
+            LocalDate effectiveFrom,
+            List<com.gpr.common.entity.PayLine> allowances,
+            List<com.gpr.common.entity.PayLine> deductions,
+            String problem) {}
+
+    /**
+     * The resolved pay package for an employee, as payroll would pay it today.
+     *
+     * <p>This exists because anything that needs to show "current pay" was otherwise obliged to
+     * re-derive it: read the contract, fall back to the position's salary grade when the contract
+     * carries no amount, then fall back again for allowances. The frontend did exactly half of
+     * that and showed ₱0.00 for an employee whose payslip said ₱50,000, because their salary lives
+     * on the position grade rather than the contract. Resolution belongs in one place, and this is
+     * that place — {@link SalaryResolver} and {@link #resolvePackageLines} are the same ones
+     * {@link #computePayslip} pays by.
+     */
+    public PayPackage payPackage(Long userId) {
+        LocalDate today = LocalDate.now();
+        User emp = userRepo.findByUserId(userId).stream()
+                .filter(u -> Objects.equals(u.getCompanyId(),
+                        com.gpr.payroll.security.TenantContext.companyId()))
+                .findFirst()
+                .orElseThrow(() -> new ResourceNotFoundException("Employee not found: " + userId));
+
+        // The position supplies the grade and the default allowance/deduction rules. Absent is
+        // fine — it just means there are no defaults to fall back to.
+        List<UserPosition> positions = userPositionRepo.findPrimaryActiveByUserId(emp.getId());
+        JobPosition position = positions.isEmpty() ? null : positions.get(0).getJobPosition();
+        com.gpr.payroll.entity.PayrollSetup setup = position == null ? null
+                : payrollSetupRepo.findActiveByJobPositionId(position.getId()).stream()
+                        .max(Comparator.comparing(s ->
+                                s.getEffectiveDate() != null ? s.getEffectiveDate() : LocalDate.MIN))
+                        .orElse(null);
+
+        SalaryResolver.Resolved pay = salaryResolver.resolve(userId, setup, today);
+        EmploymentContract contract = pay.contract();
+
+        boolean fromContract = contract != null
+                && contract.getSalaryAmount() != null
+                && contract.getSalaryAmount().signum() > 0;
+
+        BigDecimal basic = fromContract
+                ? contract.getSalaryAmount()
+                : (setup == null ? BigDecimal.ZERO : nvl(setup.getBaseSalary()));
+        // A salary grade is stated monthly; only a contract carries its own period.
+        String period = fromContract
+                ? (contract.getSalaryPeriod() == null ? "monthly" : contract.getSalaryPeriod())
+                : "monthly";
+
+        return new PayPackage(
+                userId, basic, period, nvl(pay.monthly()), pay.source(),
+                contract == null ? null : contract.getId(),
+                contract == null ? null : contract.getContractNumber(),
+                contract == null ? null : contract.getStartDate(),
+                packageRules(contract == null ? null : contract.getAllowances(),
+                        setup == null ? null : setup.getAllowancesJson()),
+                packageRules(contract == null ? null : contract.getDeductions(),
+                        setup == null ? null : setup.getDeductionsJson()),
+                pay.problem());
+    }
+
+    /**
+     * The unresolved rules for one side of the package — contract first, else the position's.
+     *
+     * <p>Mirrors {@link #resolvePackageLines}'s precedence exactly, but returns the rules rather
+     * than settled amounts: a caller showing "current pay" wants to see that an allowance is 10%
+     * of basic, not just this period's peso value of it.
+     */
+    private List<com.gpr.common.entity.PayLine> packageRules(
+            List<com.gpr.common.entity.PayLine> contractLines, String setupJson) {
+        if (contractLines != null && !contractLines.isEmpty()) return contractLines;
+        if (setupJson == null || setupJson.isBlank() || "[]".equals(setupJson.trim())) {
+            return List.of();
+        }
+        try {
+            LineItem[] items = objectMapper.readValue(setupJson, LineItem[].class);
+            List<com.gpr.common.entity.PayLine> out = new ArrayList<>();
+            for (LineItem i : items) {
+                out.add(new com.gpr.common.entity.PayLine(
+                        i.name(), i.amount(), i.amountType(), i.schedule()));
+            }
+            return out;
+        } catch (Exception e) {
+            // Same trade as resolveLineItems: a bad configuration shows an empty package rather
+            // than failing the screen, and says so in the log.
+            log.error("Malformed pay line JSON on a position setup — showing none: {}", setupJson, e);
+            return List.of();
+        }
+    }
+
+    /**
      * Who a run would cover, before creating it.
      *
      * <p>{@code processRun} silently skips anyone without a primary position or an active payroll
@@ -185,6 +297,14 @@ public class PayrollService {
         List<User> employees = userRepo.findByActiveTrue();
         Map<Long, com.gpr.kernel.dto.UserSummaryDto> summaries =
                 userDirectory.getSummaries(employees.stream().map(User::getUserId).toList());
+
+        // Pending adjustments for everyone in one query, grouped by employee. Nothing is marked
+        // posted here — a preview must not consume what it shows.
+        Map<Long, List<com.gpr.payroll.entity.SalaryAdjustment>> adjustmentsByUser =
+                salaryAdjustmentService.approvedFor(
+                                employees.stream().map(User::getUserId).toList()).stream()
+                        .collect(Collectors.groupingBy(
+                                com.gpr.payroll.entity.SalaryAdjustment::getUserId));
 
         List<RunCandidate> out = new ArrayList<>();
         for (User emp : employees) {
@@ -218,12 +338,14 @@ public class PayrollService {
 
             // Run the real computation rather than an approximation — a preview that disagrees with
             // the run it previews is worse than none.
-            Payslip p = computePayslip(emp, position, setup, periodStart, periodEnd, s);
+            Payslip p = computePayslip(emp, position, setup, periodStart, periodEnd, s,
+                    adjustmentsByUser.get(emp.getUserId()));
             out.add(new RunCandidate(
                     emp.getUserId(), emp.getEmployeeId(), name, position.getTitle(),
                     pay.monthly(), pay.source(),
                     p.getBasicSalary(), p.getIncentives(), p.getAllowanceLines(),
-                    p.getOvertimePay(), p.getOvertimeBreakdown(), p.getGrossPay(),
+                    p.getOvertimePay(), p.getOvertimeBreakdown(), p.getAdjustmentLines(),
+                    p.getGrossPay(),
                     p.getAbsences(),
                     nvl(p.getSss()).add(nvl(p.getPhilhealth()))
                             .add(nvl(p.getPagibig())).add(nvl(p.getTax())),
@@ -236,7 +358,7 @@ public class PayrollService {
 
     private static RunCandidate unpayable(User emp, String name, String position, String reason) {
         return new RunCandidate(emp.getUserId(), emp.getEmployeeId(), name, position,
-                null, null, null, null, List.of(), null, List.of(), null, null, null,
+                null, null, null, null, List.of(), null, List.of(), List.of(), null, null, null,
                 List.of(), List.of(), null, null, false, reason);
     }
 
@@ -291,6 +413,17 @@ public class PayrollService {
         java.util.Map<Long, com.gpr.kernel.dto.UserSummaryDto> summaries = userDirectory.getSummaries(
                 employees.stream().map(User::getUserId).toList());
 
+        // Pending one-off adjustments for the employees in scope. This run is the "next open run"
+        // every adjustment has been waiting for, so whatever is pending now is what it carries —
+        // tracked per employee so the exact rows paid can be stamped POSTED once the payslips exist.
+        Map<Long, List<com.gpr.payroll.entity.SalaryAdjustment>> adjustmentsByUser =
+                salaryAdjustmentService.approvedFor(
+                                employees.stream().map(User::getUserId).toList()).stream()
+                        .collect(Collectors.groupingBy(
+                                com.gpr.payroll.entity.SalaryAdjustment::getUserId));
+        List<com.gpr.payroll.entity.SalaryAdjustment> carried = new ArrayList<>();
+        Map<Long, Payslip> payslipByUser = new LinkedHashMap<>();
+
         for (User emp : employees) {
             // Resolve primary active position
             List<UserPosition> positions = userPositionRepo.findPrimaryActiveByUserId(emp.getId());
@@ -315,14 +448,25 @@ public class PayrollService {
                 continue;
             }
 
+            List<com.gpr.payroll.entity.SalaryAdjustment> mine =
+                    adjustmentsByUser.getOrDefault(emp.getUserId(), List.of());
             Payslip p = computePayslip(emp, position, setup,
-                    run.getPeriodStart(), run.getPeriodEnd(), summaries.get(emp.getUserId()));
+                    run.getPeriodStart(), run.getPeriodEnd(), summaries.get(emp.getUserId()), mine);
             p.setPayrollRun(run);
             payslips.add(p);
+            // Only for employees who actually got a payslip. Anyone skipped above (no position, not
+            // payable) keeps their adjustments pending for the next run rather than losing them.
+            carried.addAll(mine);
+            payslipByUser.put(emp.getUserId(), p);
             total = total.add(p.getNetPay());
         }
 
         payslipRepo.saveAll(payslips);
+
+        // After the save, so each adjustment can record the payslip id that proves it was paid.
+        Map<Long, Long> payslipIdByUser = new LinkedHashMap<>();
+        payslipByUser.forEach((userId, slip) -> payslipIdByUser.put(userId, slip.getId()));
+        salaryAdjustmentService.markPosted(carried, run.getId(), payslipIdByUser);
         run.setTotalAmount(total);
         run.setEmployeeCount(payslips.size());
         run.setStatus("generated");
@@ -478,22 +622,31 @@ public class PayrollService {
      *
      * @param setup may be null — the position's payroll setup supplies allowances, named
      *     deductions and the cutoff basis, but no longer gates whether someone can be paid.
+     * @param adjustments the employee's pending one-off adjustments, supplied by the caller rather
+     *     than fetched here: a preview must show them without consuming them, and a run has to know
+     *     exactly which rows it carried so it can stamp those same rows POSTED afterwards.
      */
     private Payslip computePayslip(User emp, JobPosition position,
                                    com.gpr.payroll.entity.PayrollSetup setup,
                                    LocalDate periodStart, LocalDate periodEnd,
-                                   com.gpr.kernel.dto.UserSummaryDto empSummary) {
+                                   com.gpr.kernel.dto.UserSummaryDto empSummary,
+                                   List<com.gpr.payroll.entity.SalaryAdjustment> adjustments) {
         String basis        = setup == null ? null : setup.getCompensationBasis();
         // Pay comes from what the employee signed; the position's grade is only a fallback.
-        BigDecimal monthly  = nvl(salaryResolver.resolve(emp.getUserId(), setup, periodEnd).monthly());
+        SalaryResolver.Resolved pay = salaryResolver.resolve(emp.getUserId(), setup, periodEnd);
+        BigDecimal monthly  = nvl(pay.monthly());
 
         // Basic salary for this pay period
         BigDecimal basic    = periodAmount(monthly, basis, periodStart, periodEnd);
 
         // Allowances (stored in incentives field for display), kept itemised alongside the total.
-        List<PayslipLine> allowanceLines = setup == null
-                ? List.of()
-                : resolveLineItems(setup.getAllowancesJson(), basic, "allowance", periodStart, periodEnd);
+        // The contract wins over the position's grade here exactly as it does for basic pay — two
+        // people in one role can have negotiated different packages. An empty contract list means
+        // "inherit", so every contract written before these columns existed behaves as it always did.
+        List<PayslipLine> allowanceLines = resolvePackageLines(
+                pay.contract() == null ? null : pay.contract().getAllowances(),
+                setup == null ? null : setup.getAllowancesJson(),
+                basic, "allowance", periodStart, periodEnd);
         BigDecimal allowances = sumLines(allowanceLines);
 
         // Overtime + holiday/rest-day premium pay from the employee's approved claims for this period,
@@ -503,7 +656,28 @@ public class PayrollService {
                 periodStart, periodEnd);
         BigDecimal overtimePay = ot.total();
 
-        BigDecimal gross      = basic.add(allowances).add(overtimePay);
+        // One-off adjustments (dispute corrections, retro pay, bonuses, recoveries). Itemised with
+        // the sign the type implies, so the payslip says what each one was for.
+        List<PayslipLine> adjustmentLines = new ArrayList<>();
+        BigDecimal adjEarnings = BigDecimal.ZERO;
+        BigDecimal adjDeductions = BigDecimal.ZERO;
+        // One adjustment can touch several pay lines — it is one decision, approved once, but the
+        // payslip prints each part under its own label so the employee keeps the explanation.
+        for (com.gpr.payroll.entity.SalaryAdjustment a : adjustments == null
+                ? List.<com.gpr.payroll.entity.SalaryAdjustment>of() : adjustments) {
+            for (com.gpr.payroll.entity.AdjustmentLine line : a.effectiveLines()) {
+                BigDecimal amt = nvl(line.getAmount());
+                if (amt.signum() == 0) continue;
+                adjustmentLines.add(new PayslipLine(line.getLabel(), line.signedAmount()));
+                if (line.getType() != null && line.getType().earning()) {
+                    adjEarnings = adjEarnings.add(amt);
+                } else {
+                    adjDeductions = adjDeductions.add(amt);
+                }
+            }
+        }
+
+        BigDecimal gross      = basic.add(allowances).add(overtimePay).add(adjEarnings);
 
         // Statutory deductions — computed on monthly basis, then scaled to pay period
         BigDecimal sss        = scale(computeSss(monthly),             basis);
@@ -514,10 +688,11 @@ public class PayrollService {
                                        .subtract(computePagibig(monthly));
         BigDecimal tax        = scale(computeWithholdingTax(taxable),  basis);
 
-        // Named deductions from the setup (e.g. cash advance, company loan), kept itemised.
-        List<PayslipLine> deductionLines = setup == null
-                ? List.of()
-                : resolveLineItems(setup.getDeductionsJson(), basic, "deduction", periodStart, periodEnd);
+        // Named deductions (cash advance, company loan…), contract first, then the position's.
+        List<PayslipLine> deductionLines = resolvePackageLines(
+                pay.contract() == null ? null : pay.contract().getDeductions(),
+                setup == null ? null : setup.getDeductionsJson(),
+                basic, "deduction", periodStart, periodEnd);
         BigDecimal named      = sumLines(deductionLines);
 
         // Approved leave whose type the company marks unpaid (LWOP by default) — days not worked
@@ -526,7 +701,8 @@ public class PayrollService {
                 emp.getUserId(), emp.getCompanyId(), monthly,
                 periodStart, periodEnd);
 
-        BigDecimal totalDed   = sss.add(phi).add(pag).add(tax).add(named).add(unpaid.amount());
+        BigDecimal totalDed   = sss.add(phi).add(pag).add(tax).add(named)
+                                   .add(unpaid.amount()).add(adjDeductions);
         BigDecimal net        = gross.subtract(totalDed).max(BigDecimal.ZERO);
 
         String employeeName = empSummary == null ? emp.getEmployeeId()
@@ -544,6 +720,9 @@ public class PayrollService {
                 .allowanceLines(new ArrayList<>(allowanceLines))
                 .overtimePay(overtimePay)
                 .overtimeBreakdown(ot.lines())
+                .adjustmentLines(adjustmentLines)
+                .adjustmentEarnings(adjEarnings)
+                .adjustmentDeductions(adjDeductions)
                 .grossPay(gross)
                 .absences(unpaid.amount())
                 .deductionLines(new ArrayList<>(deductionLines))
@@ -647,6 +826,59 @@ public class PayrollService {
      * <p>Malformed JSON yields an empty list, so a bad configuration under-deducts rather than
      * failing the run. That is a deliberate trade but a lossy one — see the warning log.
      */
+    /**
+     * One side of the pay package, resolved with the contract taking precedence over the position.
+     *
+     * <p>Empty and null on the contract both mean "inherit the position's". A contract that should
+     * grant nothing is expressed by the position granting nothing — giving empty a second meaning
+     * ("explicitly none") would silently strip allowances from every contract written before these
+     * columns existed, which is the whole set of them.
+     */
+    private List<PayslipLine> resolvePackageLines(
+            List<com.gpr.common.entity.PayLine> contractLines, String setupJson,
+            BigDecimal basic, String what, LocalDate periodStart, LocalDate periodEnd) {
+        if (contractLines != null && !contractLines.isEmpty()) {
+            return resolvePayLines(contractLines, basic, what, periodStart, periodEnd);
+        }
+        return setupJson == null
+                ? List.of()
+                : resolveLineItems(setupJson, basic, what, periodStart, periodEnd);
+    }
+
+    /**
+     * Turns pay-structure rules into settled payslip lines: percentages applied to basic, items
+     * outside this period dropped, zero lines omitted.
+     *
+     * <p>The typed twin of {@link #resolveLineItems}, which does the same for the position's
+     * JSON-stringified copy. Both exist only because the position's column predates the typed one;
+     * the arithmetic is shared through {@link #applyLine} so the two can't diverge.
+     */
+    private List<PayslipLine> resolvePayLines(
+            List<com.gpr.common.entity.PayLine> items, BigDecimal basic, String what,
+            LocalDate periodStart, LocalDate periodEnd) {
+        List<PayslipLine> lines = new ArrayList<>();
+        for (com.gpr.common.entity.PayLine item : items) {
+            if (item == null) continue;
+            if (!appliesToPeriod(item.getSchedule(), periodStart, periodEnd)) continue;
+            PayslipLine line = applyLine(
+                    item.getName(), item.getAmount(), item.getAmountType(), basic, what);
+            if (line != null) lines.add(line);
+        }
+        return lines;
+    }
+
+    /** Percentage-or-fixed arithmetic and labelling, shared by both line resolvers. */
+    private static PayslipLine applyLine(String name, BigDecimal rawAmount, String amountType,
+                                         BigDecimal basic, String what) {
+        BigDecimal amt = nvl(rawAmount);
+        if ("PERCENTAGE".equals(amountType)) {
+            amt = basic.multiply(amt.divide(BigDecimal.valueOf(100), 4, RoundingMode.HALF_UP));
+        }
+        amt = amt.setScale(2, RoundingMode.HALF_UP);
+        if (amt.signum() == 0) return null; // A zero line is noise on a payslip.
+        return new PayslipLine(name == null || name.isBlank() ? what : name, amt);
+    }
+
     private List<PayslipLine> resolveLineItems(
             String json, BigDecimal basic, String what, LocalDate periodStart, LocalDate periodEnd) {
         if (json == null || json.isBlank() || "[]".equals(json.trim())) return List.of();
@@ -655,14 +887,9 @@ public class PayrollService {
             List<PayslipLine> lines = new ArrayList<>();
             for (LineItem item : items) {
                 if (!appliesToPeriod(item.schedule(), periodStart, periodEnd)) continue;
-                BigDecimal amt = nvl(item.amount());
-                if ("PERCENTAGE".equals(item.amountType())) {
-                    amt = basic.multiply(amt.divide(BigDecimal.valueOf(100), 4, RoundingMode.HALF_UP));
-                }
-                amt = amt.setScale(2, RoundingMode.HALF_UP);
-                if (amt.signum() == 0) continue; // A zero line is noise on a payslip.
-                lines.add(new PayslipLine(
-                        item.name() == null || item.name().isBlank() ? what : item.name(), amt));
+                PayslipLine line = applyLine(
+                        item.name(), item.amount(), item.amountType(), basic, what);
+                if (line != null) lines.add(line);
             }
             return lines;
         } catch (Exception e) {
@@ -771,6 +998,11 @@ public class PayrollService {
             } else if (p.getOvertimePay() != null && p.getOvertimePay().signum() > 0) {
                 row(sheet, r++, "Overtime/Premium Pay", p.getOvertimePay().doubleValue());
             }
+            // Each adjustment gets its own line on the side it belongs to. Without them the gross
+            // would exceed basic + allowances + overtime with nothing on the sheet explaining it.
+            for (PayslipLine line : adjustmentLines(p, true)) {
+                row(sheet, r++, line.getLabel(), line.getAmount().doubleValue());
+            }
             row(sheet, r++, "Gross Pay",     p.getGrossPay().doubleValue());
             row(sheet, r++, "");
             row(sheet, r++, "DEDUCTIONS", "");
@@ -781,6 +1013,9 @@ public class PayrollService {
             row(sheet, r++, "Absences",         p.getAbsences().doubleValue());
             row(sheet, r++, "Late Penalties",   p.getLatePenalties().doubleValue());
             row(sheet, r++, "Cash Advances",    p.getCashAdvances().doubleValue());
+            for (PayslipLine line : adjustmentLines(p, false)) {
+                row(sheet, r++, line.getLabel(), line.getAmount().abs().doubleValue());
+            }
             row(sheet, r++, "Total Deductions", p.getTotalDeductions().doubleValue());
             row(sheet, r++, "");
             row(sheet, r++, "NET PAY", p.getNetPay().doubleValue());
@@ -789,6 +1024,18 @@ public class PayrollService {
         } catch (Exception e) {
             throw new RuntimeException("Excel generation failed", e);
         }
+    }
+
+    /**
+     * The adjustment lines for one side of the payslip. They are stored signed — positive is an
+     * earning — so the sign is what sorts them, not the type, which the payslip no longer carries.
+     */
+    private static List<PayslipLine> adjustmentLines(Payslip p, boolean earnings) {
+        if (p.getAdjustmentLines() == null) return List.of();
+        return p.getAdjustmentLines().stream()
+                .filter(l -> nvl(l.getAmount()).signum() != 0
+                        && (nvl(l.getAmount()).signum() > 0) == earnings)
+                .toList();
     }
 
     private void row(Sheet sheet, int rowNum, String... values) {

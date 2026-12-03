@@ -40,6 +40,20 @@ public class PayrollController {
         return ResponseEntity.ok(payrollService.getStats());
     }
 
+    /**
+     * What this employee is paid today, resolved the way a run resolves it — contract first, then
+     * the position's salary grade and its allowance/deduction defaults.
+     *
+     * <p>Exposed so screens that show "current pay" read the resolution rather than re-deriving
+     * it. Anything that re-derives it gets half of it right: the salary-adjustment dialog showed
+     * ₱0.00 for an employee whose payslip said ₱50,000, because it read only the contract.
+     */
+    @GetMapping("/employees/{userId}/pay-package")
+    @PreAuthorize("isAuthenticated()")
+    public ResponseEntity<PayrollService.PayPackage> payPackage(@PathVariable Long userId) {
+        return ResponseEntity.ok(payrollService.payPackage(userId));
+    }
+
     @GetMapping("/runs")
     @PreAuthorize("hasRole('ADMIN') or hasAuthority('PAYROLL_MANAGEMENT:VIEW_ALL_PAYSLIPS') or hasAuthority('PAYROLL_MANAGEMENT:MANAGE_PAYROLL')")
     public ResponseEntity<Page<PayrollRun>> getRuns(
